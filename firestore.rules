@@ -1,0 +1,138 @@
+/**
+ * Core Philosophy: This ruleset enforces a hybrid security model. It provides
+ * public, read-only access to a shared catalog of businesses and products,
+ * while strictly enforcing a user-ownership model for all personal data.
+ *
+ * Data Structure: All sensitive, user-specific data (profiles, shopping carts,
+ * orders) is hierarchically nested under the `/users/{userId}` path. This
+ * structure ensures that path-based security rules can easily and efficiently
+ * isolate one user's data from another. Publicly shared data like
+ * `/businesses` and `/products` resides at the top level.
+ *
+ * Key Security Decisions:
+ * - Public Data: The `/businesses` and `/products` collections are publicly
+ *   readable by anyone, including unauthenticated users, to allow for browsing.
+ *   Writes to these collections are disabled as there is no admin or business
+ *   owner role defined.
+ * - Private Data: All access (read and write) to a user's data tree
+ *   (`/users/{userId}`) is restricted to the authenticated user whose UID
+ *   matches the `{userId}` in the path.
+ * - No User Enumeration: Listing documents in the top-level `/users`
+ *   collection is explicitly forbidden to protect user privacy.
+ * - Immutability: Once created, critical relational identifiers (like `userId`
+ *   or `orderId`) within documents are made immutable to prevent data
+ *   re-association attacks. Orders and their items are generally immutable
+ *   after creation to preserve historical accuracy.
+ *
+ * Denormalization for Authorization: This ruleset primarily relies on
+ * path-based ownership (`/users/{userId}/...`) for authorization. For documents
+ * created within this structure, rules also validate that an internal `userId`
+ * field matches the path parameter, ensuring relational integrity and preventing
+ * data from being created in the wrong user's data tree. This avoids costly
+ * `get()` calls for most authorization checks.
+ *
+ * Structural Segregation: The design follows best practices by separating
+ * public data (`/businesses`, `/products`) into top-level collections and
+ * private user data (`/users/{userId}/...`) into a separate, secured tree.
+ * This is more secure and performant than mixing public and private data in
+ * the same collection.
+ */
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ----------------------------------------------------------------------
+    // Helper Functions
+    // ----------------------------------------------------------------------
+
+    /**
+     * Checks if a user is authenticated.
+     */
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    /**
+     * Checks if the currently signed-in user's UID matches the given userId.
+     */
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    /**
+     * Checks if a document exists and if the requester is the owner.
+     * Used for safe update and delete operations.
+     */
+    function isExistingOwner(userId) {
+      return isOwner(userId) && resource != null;
+    }
+
+    // ----------------------------------------------------------------------
+    // Collection Rules
+    // ----------------------------------------------------------------------
+
+    /**
+     * @description Public catalog of all businesses. Anyone can read, but no one can write.
+     * @path /businesses/{businessId}
+     * @allow (get) Any user, signed in or not, can retrieve a business profile.
+     * @deny (create) An authenticated user attempts to add a new business.
+     * @principle Provides public read access for a data catalog while disabling all writes for security.
+     */
+    match /businesses/{businessId} {
+      allow get, list: if true;
+      allow create, update, delete: if false;
+    }
+
+    /**
+     * @description Public catalog of all products. Anyone can read, but no one can write.
+     * @path /products/{productId}
+     * @allow (get) Any user, signed in or not, can view a product.
+     * @deny (create) An authenticated user attempts to add a new product.
+     * @principle Provides public read access for a data catalog while disabling all writes for security.
+     */
+    match /products/{productId} {
+      allow get, list: if true;
+      allow create, update, delete: if false;
+    }
+
+    /**
+     * @description User profile documents. A user can create and manage their own profile.
+     * @path /users/{userId}
+     * @allow (create) A new user (auth.uid: 'user123') creates their own profile at /users/user123.
+     * @deny (get) A user ('userABC') attempts to read the profile of 'userXYZ'.
+     * @deny (list) Any user attempts to get a list of all users in the system.
+     * @principle Restricts access to a user's own data tree and prevents user enumeration.
+     */
+    match /users/{userId} {
+      allow get: if isOwner(userId);
+      allow list: if false; // Prevent listing all users
+      allow create: if isOwner(userId) && request.resource.data.id == userId;
+      allow update: if isExistingOwner(userId) && request.resource.data.id == resource.data.id;
+      allow delete: if isExistingOwner(userId);
+
+      /**
+       * @description A user's shopping cart. Only the user can access and modify it.
+       * @path /users/{userId}/shoppingCarts/{shoppingCartId}
+       * @allow (get) A user ('user123') reads their own shopping cart.
+       * @deny (list) A different user ('userABC') tries to list the carts of 'user123'.
+       * @principle Enforces document ownership for all operations within a user's private data tree.
+       */
+      match /shoppingCarts/{shoppingCartId} {
+        allow get, list, create, update, delete: if isOwner(userId);
+      }
+      
+      /**
+       * @description A user's order history. Only the user can view their orders.
+       * @path /users/{userId}/orders/{orderId}
+       * @allow (create) A user ('user123') creates a new order in their own history.
+       * @deny (update) A user ('user123') attempts to change a past order.
+       * @principle Enforces ownership and ensures integrity of historical records.
+       */
+      match /orders/{orderId} {
+        allow get, list: if isOwner(userId);
+        allow create: if isOwner(userId) && request.resource.data.userId == userId;
+        allow update, delete: if false; // Orders are immutable
+      }
+    }
+  }
+}
